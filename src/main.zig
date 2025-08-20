@@ -150,6 +150,15 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "-r") or std.mem.eql(u8, args[i], "--reload")) {
             try service.reloadConfig(gpa, io);
             return;
+        } else if (std.mem.eql(u8, args[i], "-m") or std.mem.eql(u8, args[i], "--mode")) {
+            if (i + 1 < args.len) {
+                i += 1;
+                try service.changeMode(gpa, io, args[i]);
+                return;
+            } else {
+                std.debug.print("Error: --mode requires a mode name\n", .{});
+                return;
+            }
         } else if (std.mem.eql(u8, args[i], "-h") or std.mem.eql(u8, args[i], "--no-hotload")) {
             no_hotload = true;
         } else if (std.mem.eql(u8, args[i], "-P") or std.mem.eql(u8, args[i], "--profile")) {
@@ -587,6 +596,7 @@ fn printHelp() void {
         \\  -k, --key <keyspec>    Synthesize a keypress
         \\  -t, --text <text>      Synthesize text input
         \\  -r, --reload           Reload config on running instance
+        \\  -m, --mode <mode>      Change mode on running instance
         \\  -v, --version          Print version
         \\      --list-devices     List connected HID keyboards as paste-ready
         \\                         .device blocks for skhdrc

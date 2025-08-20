@@ -637,6 +637,36 @@ pub fn reloadConfig(allocator: std.mem.Allocator, io: std.Io) !void {
     std.debug.print("Sent reload signal to skhd (PID {d})\n", .{pid});
 }
 
+pub fn changeMode(allocator: std.mem.Allocator, io: std.Io, mode_name: []const u8) !void {
+    // Read PID file to find running instance
+    const pid = try readPidFile(allocator, io) orelse {
+        std.debug.print("skhd is not running (no PID file found)\n", .{});
+        return error.NotRunning;
+    };
+
+    // Check if process is actually running
+    if (!isProcessRunning(pid)) {
+        std.debug.print("skhd is not running (PID {d} not found)\n", .{pid});
+        removePidFile(allocator, io);
+        return error.NotRunning;
+    }
+
+    // Write mode name to temporary file
+    const username = @import("utils.zig").getenv("USER") orelse "unknown";
+    const mode_file_path = try std.fmt.allocPrint(allocator, "/tmp/skhd_{s}.mode", .{username});
+    defer allocator.free(mode_file_path);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mode_file_path, .data = mode_name });
+
+    // Send SIGUSR2 to change mode
+    std.posix.kill(pid, std.posix.SIG.USR2) catch |err| {
+        std.debug.print("Failed to send mode change signal to PID {d}: {}\n", .{ pid, err });
+        return error.SignalFailed;
+    };
+
+    std.debug.print("Sent mode change signal to skhd (PID {d}) for mode '{s}'\n", .{ pid, mode_name });
+}
+
 /// State of the LaunchAgent as known to launchd, from `launchctl list`.
 const DaemonState = union(enum) {
     /// Agent isn't loaded into launchd at all (nobody ran --start-service or

@@ -29,6 +29,7 @@ const Skhd = @This();
 // Global reference for signal handler
 var global_skhd: ?*Skhd = null;
 var reload_requested: std.atomic.Value(bool) = .init(false);
+var mode_change_requested: std.atomic.Value(bool) = .init(false);
 var stop_requested: std.atomic.Value(bool) = .init(false);
 var hotload_refresh_pending: std.atomic.Value(bool) = .init(false);
 
@@ -618,6 +619,12 @@ fn watchdogCallback(_: c.CFRunLoopTimerRef, info: ?*anyopaque) callconv(.c) void
             log.err("Failed to reload config: {}", .{err});
         };
     }
+    if (mode_change_requested.swap(false, .acq_rel)) {
+        log.info("Received SIGUSR2, changing mode", .{});
+        self.changeModeFromFile() catch |err| {
+            log.err("Failed to change mode: {}", .{err});
+        };
+    }
     self.processPendingHotReloadRefresh();
 
     const trusted = service.hasAccessibilityPermissions();
@@ -651,6 +658,14 @@ pub fn run(self: *Skhd, enable_hotload: bool) !void {
         .flags = 0,
     };
     std.posix.sigaction(.USR1, &usr1_act, null);
+
+    // Set up signal handler for mode change
+    const usr2_act = std.posix.Sigaction{
+        .handler = .{ .handler = handleSigusr2 },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.USR2, &usr2_act, null);
 
     // Set up signal handler for SIGINT (Ctrl+C) to print trace summary
     const int_act = std.posix.Sigaction{
@@ -1676,6 +1691,11 @@ fn handleSigusr1(_: std.posix.SIG) callconv(.c) void {
     reload_requested.store(true, .release);
 }
 
+/// Signal handler for SIGUSR2 - change mode
+fn handleSigusr2(_: std.posix.SIG) callconv(.c) void {
+    mode_change_requested.store(true, .release);
+}
+
 /// Signal handler for SIGINT - stop the run loop to allow graceful shutdown
 fn handleSigint(_: std.posix.SIG) callconv(.c) void {
     stop_requested.store(true, .release);
@@ -1768,6 +1788,81 @@ pub fn reloadConfig(self: *Skhd) !void {
     self.requestHotReloadRefresh();
 
     log.info("Configuration reloaded successfully", .{});
+}
+
+/// Longest mode request `--mode` may send. Longer requests are rejected, not
+/// truncated: a truncated name could select a different, existing mode.
+const max_mode_request_bytes = 256;
+
+/// Read a `--mode` request file. Fails with `error.StreamTooLong` when it
+/// exceeds `max_mode_request_bytes`. Caller owns the returned bytes.
+fn readModeRequest(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) ![]u8 {
+    // readFileAlloc errors once the limit is reached, so allow one extra byte.
+    return dir.readFileAlloc(io, sub_path, allocator, .limited(max_mode_request_bytes + 1));
+}
+
+/// Change mode by reading mode name from temporary file
+pub fn changeModeFromFile(self: *Skhd) !void {
+    // Read mode name from temporary file
+    const username = @import("utils.zig").getenv("USER") orelse "unknown";
+    const mode_file_path = try std.fmt.allocPrint(self.allocator, "/tmp/skhd_{s}.mode", .{username});
+    defer self.allocator.free(mode_file_path);
+
+    // Clean up the temporary file, including a rejected request
+    defer std.Io.Dir.deleteFileAbsolute(self.io, mode_file_path) catch {};
+
+    const content = readModeRequest(self.allocator, self.io, std.Io.Dir.cwd(), mode_file_path) catch |err| {
+        log.err("Failed to read mode file {s}: {}", .{ mode_file_path, err });
+        return err;
+    };
+    defer self.allocator.free(content);
+
+    try self.changeMode(std.mem.trim(u8, content, " \n\r\t"));
+}
+
+test "readModeRequest accepts a request of exactly the maximum length" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name: [max_mode_request_bytes]u8 = @splat('m');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "req", .data = &name });
+
+    const content = try readModeRequest(std.testing.allocator, std.testing.io, tmp.dir, "req");
+    defer std.testing.allocator.free(content);
+    try std.testing.expectEqualStrings(&name, content);
+}
+
+test "readModeRequest rejects an oversized request instead of truncating it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Its first max_mode_request_bytes bytes form a valid name; truncation
+    // would select that mode.
+    const oversized: [max_mode_request_bytes + 1]u8 = @splat('m');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "req", .data = &oversized });
+
+    try std.testing.expectError(error.StreamTooLong, readModeRequest(std.testing.allocator, std.testing.io, tmp.dir, "req"));
+}
+
+/// Change to specified mode and execute its on_enter command
+pub fn changeMode(self: *Skhd, mode_name: []const u8) !void {
+    log.info("Changing to mode: {s}", .{mode_name});
+
+    // Find the requested mode
+    const new_mode = self.mappings.mode_map.getPtr(mode_name) orelse {
+        log.err("Mode '{s}' not found", .{mode_name});
+        return error.ModeNotFound;
+    };
+
+    // Change to the new mode; a pending sequence borrows the old mode's hotkeys
+    self.cancelPendingSequence();
+    self.current_mode = new_mode;
+
+    // Execute the mode's on_enter command if it exists
+    if (new_mode.command) |mode_cmd| {
+        log.info("Executing mode command: {s}", .{mode_cmd});
+        try forkAndExec(self.mappings.shell, mode_cmd, self.verbose);
+    }
+
+    log.info("Successfully changed to mode: {s}", .{mode_name});
 }
 
 pub fn enableHotReload(self: *Skhd) !void {
